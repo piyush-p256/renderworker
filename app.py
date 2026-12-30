@@ -305,8 +305,8 @@ class ListenerManager:
         try:
             client = TelegramClient(
                 StringSession(user['telegram_session']),
-                int(os.environ.get('TELEGRAM_API_ID', 2040)), # Fallback for demo
-                os.environ.get('TELEGRAM_API_HASH', 'b18441a1ff607e10a989891a5462e627')
+                int(os.environ.get('TELEGRAM_API_ID')), # Fallback for demo
+                os.environ.get('TELEGRAM_API_HASH', '')
             )
             
             await client.connect() 
