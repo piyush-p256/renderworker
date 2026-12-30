@@ -203,11 +203,16 @@ app.add_middleware(
 
 # Configuration
 CONFIG = {
-    'BACKEND_URL': os.environ.get('BACKEND_URL', 'https://teledrive-hhh9.onrender.com').rstrip('/'),
+    'BACKEND_URL': os.environ.get('BACKEND_URL', 'http://127.0.0.1:8000').rstrip('/'),
     'MAX_CHUNK_SIZE': 50 * 1024 * 1024,  # 50MB per chunk
     'UPLOAD_DIR': '/tmp/uploads',
     'BOT_API_SIZE_LIMIT': 20 * 1024 * 1024, # 20MB (Allowed for Bot API)
 }
+
+INTERNAL_SERVICE_TOKEN = os.environ.get('INTERNAL_SERVICE_TOKEN', '').strip()
+if not INTERNAL_SERVICE_TOKEN:
+    print("⚠️  WARNING: INTERNAL_SERVICE_TOKEN not set — /api/internal/* calls will fail with 401.")
+INTERNAL_HEADERS = {'X-Internal-Token': INTERNAL_SERVICE_TOKEN} if INTERNAL_SERVICE_TOKEN else {}
 
 if CONFIG['BACKEND_URL'] == 'http://127.0.0.1:8000':
     print("\n⚠️  WARNING: Using default BACKEND_URL (http://127.0.0.1:8000)")
@@ -275,6 +280,7 @@ class ListenerManager:
             response = requests.get(
                 f"{CONFIG['BACKEND_URL']}/api/internal/listeners",
                 params={"worker_url": worker_url},
+                headers=INTERNAL_HEADERS,
                 timeout=10
             )
             
@@ -359,6 +365,7 @@ class ListenerManager:
             requests.post(
                 f"{CONFIG['BACKEND_URL']}/api/internal/register-file",
                 json=payload,
+                headers=INTERNAL_HEADERS,
                 timeout=10
             )
             print(f"Registered file {file_name} with backend")
@@ -1367,6 +1374,11 @@ async def download_file(request: Request, messageId: str, token: str, fileName: 
             print(f"Token verification failed: {str(e)}")
             raise HTTPException(status_code=401, detail='Failed to verify token')
         
+        # Support multi-part split files via comma-separated messageId ("101,102")
+        if ',' in str(messageId):
+            part_ids = [m.strip() for m in str(messageId).split(',') if m.strip()]
+            return await stream_split_full_file(request, part_ids, credentials, fileName)
+
         # Get Range header if present
         range_header = request.headers.get('Range')
         
@@ -1408,6 +1420,100 @@ async def download_file(request: Request, messageId: str, token: str, fileName: 
         import traceback
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
+
+
+async def stream_split_full_file(request: Request, part_ids, credentials, file_name):
+    """Stream a multi-part split file from Telegram as a single seamless HTTP response (supports Range requests)."""
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+
+    user_id = credentials.get('user_id')
+    cached_client = listener_manager.clients.get(user_id) if user_id else None
+    should_disconnect = True
+    client = None
+
+    if cached_client and cached_client.is_connected():
+        client = cached_client
+        should_disconnect = False
+    else:
+        api_id = int(credentials.get('telegram_api_id') or os.environ.get('TELEGRAM_API_ID', '0'))
+        api_hash = credentials.get('telegram_api_hash') or os.environ.get('TELEGRAM_API_HASH', '')
+        client = TelegramClient(StringSession(credentials['telegram_session']), api_id, api_hash)
+        await client.connect()
+
+    try:
+        entity = await client.get_entity(int(credentials['channel_id']))
+        part_msgs = []
+        total_size = 0
+        for mid in part_ids:
+            msg = await client.get_messages(entity, ids=int(mid))
+            if not msg or not msg.file:
+                raise HTTPException(status_code=404, detail=f'Split part message {mid} not found')
+            sz = int(msg.file.size)
+            part_msgs.append((msg, total_size, total_size + sz, sz))
+            total_size += sz
+
+        range_header = request.headers.get('Range')
+        status_code = 200
+        start_byte = 0
+        end_byte = total_size - 1
+
+        if range_header and total_size > 0:
+            range_str = range_header.replace('bytes=', '').strip()
+            parts_r = range_str.split('-', 1)
+            start_byte = int(parts_r[0]) if parts_r[0] else 0
+            end_byte = int(parts_r[1]) if len(parts_r) > 1 and parts_r[1] else total_size - 1
+            if start_byte < 0 or start_byte >= total_size:
+                raise HTTPException(status_code=416, detail='Range Not Satisfiable')
+            end_byte = min(end_byte, total_size - 1)
+            status_code = 206
+
+        content_length = (end_byte - start_byte + 1) if total_size > 0 else 0
+
+        async def _iter_parts():
+            try:
+                for msg, p_start, p_end, _sz in part_msgs:
+                    if p_end <= start_byte or p_start > end_byte:
+                        continue
+                    rel_start = max(0, start_byte - p_start)
+                    rel_end = min(_sz - 1, end_byte - p_start)
+                    need = rel_end - rel_start + 1
+                    sent = 0
+                    async for chunk in client.iter_download(msg.media, offset=rel_start, request_size=512 * 1024):
+                        if sent >= need:
+                            break
+                        if sent + len(chunk) > need:
+                            yield chunk[: need - sent]
+                            sent = need
+                            break
+                        yield chunk
+                        sent += len(chunk)
+            finally:
+                if should_disconnect and client and client.is_connected():
+                    await client.disconnect()
+
+        headers = {
+            'Accept-Ranges': 'bytes',
+            'Content-Disposition': f'attachment; filename="{file_name}"',
+            'Content-Length': str(content_length),
+        }
+        if status_code == 206:
+            headers['Content-Range'] = f'bytes {start_byte}-{end_byte}/{total_size}'
+
+        return StreamingResponse(
+            _iter_parts(),
+            status_code=status_code,
+            media_type='application/octet-stream',
+            headers=headers,
+        )
+    except HTTPException:
+        if should_disconnect and client and client.is_connected():
+            await client.disconnect()
+        raise
+    except Exception as e:
+        if should_disconnect and client and client.is_connected():
+            await client.disconnect()
+        raise HTTPException(status_code=500, detail=f'Split stream error: {e}')
 
 
 async def stream_file_range(request: Request, message_id, credentials, file_name, range_start, range_end):
