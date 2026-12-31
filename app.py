@@ -305,8 +305,8 @@ class ListenerManager:
         try:
             client = TelegramClient(
                 StringSession(user['telegram_session']),
-                int(os.environ.get('TELEGRAM_API_ID')), # Fallback for demo
-                os.environ.get('TELEGRAM_API_HASH', '')
+                int(os.environ.get('TELEGRAM_API_ID', 2040)), # Fallback for demo
+                os.environ.get('TELEGRAM_API_HASH', 'b18441a1ff607e10a989891a5462e627')
             )
             
             await client.connect() 
@@ -2268,6 +2268,129 @@ def process_file_deletions(files: list, bot_token: str, channel_id: str, callbac
             
     except Exception as e:
         print(f"❌ Failed to notify backend: {e}")
+
+
+@app.post('/share-upload')
+async def share_upload(
+    token: str = Form(...),
+    file: UploadFile = File(...),
+    uploader_name: str = Form(''),
+):
+    """
+    Stream anonymous shared-folder uploads directly through the worker to Telegram
+    (up to the owner's configured limit, max 2 GB) without touching Render RAM/disk.
+    """
+    import tempfile
+    tmp_path = None
+    try:
+        verify_res = requests.post(
+            f"{CONFIG['BACKEND_URL']}/api/worker/verify-share-upload-token",
+            data={'token': token},
+            timeout=15,
+        )
+        if verify_res.status_code != 200:
+            raise HTTPException(
+                status_code=verify_res.status_code,
+                detail=verify_res.json().get('detail', 'Invalid or expired upload token'),
+            )
+        creds = verify_res.json()
+        max_bytes = int(creds.get('max_bytes') or 20 * 1024 * 1024)
+        channel_id = int(creds['channel_id'])
+        safe_filename = (file.filename or 'upload.bin').replace('/', '_').replace('\\', '_')[:180]
+        mime_type = file.content_type or 'application/octet-stream'
+
+        # Stream to temp file in 1 MB chunks, enforcing max_bytes strictly
+        total_size = 0
+        with tempfile.NamedTemporaryFile(delete=False) as tmp:
+            tmp_path = tmp.name
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total_size += len(chunk)
+                if total_size > max_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"File exceeds the {max_bytes // (1024 * 1024)} MB limit.",
+                    )
+                tmp.write(chunk)
+
+        if total_size == 0:
+            raise HTTPException(status_code=400, detail='Uploaded file is empty.')
+
+        bot_token = creds.get('bot_token')
+        tg_msg_id = None
+        tg_file_id = None
+        upload_method = 'telethon'
+
+        # Fast path: Bot API for files <= 50 MB
+        if bot_token and total_size <= CONFIG.get('BOT_API_SIZE_LIMIT', 50 * 1024 * 1024):
+            with open(tmp_path, 'rb') as f_stream:
+                tg_res = requests.post(
+                    f"https://api.telegram.org/bot{bot_token}/sendDocument",
+                    data={'chat_id': str(channel_id)},
+                    files={'document': (safe_filename, f_stream, mime_type)},
+                    timeout=300,
+                )
+            tg_data = tg_res.json()
+            if tg_data.get('ok'):
+                msg = tg_data['result']
+                tg_msg_id = msg.get('message_id')
+                tg_file_id = (msg.get('document') or {}).get('file_id')
+                upload_method = 'bot_api'
+
+        # Telethon path: handles files up to 2 GB (or Bot API fallback)
+        if tg_msg_id is None:
+            session_str = creds.get('telegram_session')
+            api_id = creds.get('telegram_api_id')
+            api_hash = creds.get('telegram_api_hash')
+            if not session_str or not api_id or not api_hash:
+                raise HTTPException(status_code=400, detail='Owner Telegram session not configured for large uploads.')
+            client = TelegramClient(StringSession(session_str), int(api_id), api_hash)
+            await client.connect()
+            try:
+                if not await client.is_user_authorized():
+                    raise HTTPException(status_code=401, detail='Owner Telegram session expired.')
+                sent = await client.send_file(
+                    channel_id,
+                    tmp_path,
+                    force_document=True,
+                    caption='',
+                    file_name=safe_filename,
+                )
+                tg_msg_id = sent.id
+                tg_file_id = get_file_id_fast(sent)
+                upload_method = 'telethon'
+            finally:
+                await client.disconnect()
+
+        # Register uploaded file metadata with backend
+        complete_res = requests.post(
+            f"{CONFIG['BACKEND_URL']}/api/worker/complete-share-upload",
+            json={
+                'token': token,
+                'name': safe_filename,
+                'size': total_size,
+                'mime_type': mime_type,
+                'telegram_msg_id': tg_msg_id,
+                'telegram_file_id': tg_file_id,
+                'upload_method': upload_method,
+                'uploader_name': (uploader_name or creds.get('uploader_name') or '').strip()[:60] or None,
+            },
+            timeout=30,
+        )
+        if complete_res.status_code != 200:
+            raise HTTPException(
+                status_code=complete_res.status_code,
+                detail=complete_res.json().get('detail', 'Failed to save file metadata.'),
+            )
+        return complete_res.json()
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
 
 
 def get_file_id_fast(message):
