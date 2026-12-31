@@ -225,6 +225,46 @@ credentials_cache = {}
 upload_progress = {}
 upload_locks = defaultdict(threading.Lock)
 
+# Concurrency controls (env-tunable for VPS scaling)
+MAX_CONCURRENT_UPLOADS = max(1, int(os.environ.get('MAX_CONCURRENT_UPLOADS', '4')))
+_UPLOAD_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_UPLOADS)
+
+# Warm per-user TelegramClient pool (avoids repeated MTProto TCP handshakes)
+_USER_CLIENT_POOL = {}  # key -> {"client": TelegramClient, "lock": asyncio.Lock, "last_used": float}
+_POOL_LOCK = asyncio.Lock()
+
+
+async def _get_pooled_client(session_str: str, api_id: int, api_hash: str) -> TelegramClient:
+    """Return a connected, authorized pooled TelegramClient for this user session."""
+    key = hashlib.sha256(f"{api_id}:{session_str}".encode()).hexdigest()[:24]
+    async with _POOL_LOCK:
+        entry = _USER_CLIENT_POOL.get(key)
+        if not entry:
+            entry = {
+                "client": TelegramClient(StringSession(session_str), int(api_id), api_hash),
+                "lock": asyncio.Lock(),
+                "last_used": time.time(),
+            }
+            _USER_CLIENT_POOL[key] = entry
+    async with entry["lock"]:
+        cli = entry["client"]
+        if not cli.is_connected():
+            await cli.connect()
+        if not await cli.is_user_authorized():
+            raise HTTPException(status_code=401, detail='Owner Telegram session expired.')
+        entry["last_used"] = time.time()
+        return cli
+
+
+def _post_multipart_sync(url: str, data: dict, file_path: str, field_name: str, filename: str, mime_type: str, timeout: int = 300):
+    with open(file_path, 'rb') as f_stream:
+        return requests.post(
+            url,
+            data=data,
+            files={field_name: (filename, f_stream, mime_type)},
+            timeout=timeout,
+        )
+
 # Create upload directory if it doesn't exist
 os.makedirs(CONFIG['UPLOAD_DIR'], exist_ok=True)
 
@@ -474,12 +514,13 @@ async def upload_telegram_thumbnail(
         files = {'photo': ('thumbnail.jpg', content)}
         data = {'chat_id': channel_id}
         
-        # Use requests (sync) or httpx (async) - using requests for simplicity matching existing code
-        response = requests.post(
+        # Non-blocking Bot API photo upload so event loop stays responsive
+        response = await asyncio.to_thread(
+            requests.post,
             f'https://api.telegram.org/bot{bot_token}/sendPhoto',
             data=data,
             files=files,
-            timeout=30
+            timeout=30,
         )
         
         result = response.json()
@@ -519,8 +560,12 @@ async def get_telegram_thumbnail(file_id: str, auth_token: str = None):
 
         bot_token = credentials.get('bot_token')
         
-        # 1. Get File Path
-        response = requests.get(f'https://api.telegram.org/bot{bot_token}/getFile?file_id={file_id}', timeout=10)
+        # 1. Get File Path (non-blocking)
+        response = await asyncio.to_thread(
+            requests.get,
+            f'https://api.telegram.org/bot{bot_token}/getFile?file_id={file_id}',
+            timeout=10,
+        )
         result = response.json()
         
         if not result.get('ok'):
@@ -1075,17 +1120,16 @@ def upload_with_bot_api(upload_id, file_path, credentials):
         
         print(f"Uploading {file_name} via Bot API...")
         
-        # Upload file to Telegram
-        with open(file_path, 'rb') as f:
-            files = {'document': (file_name, f)}
-            data = {'chat_id': channel_id}
-            
-            response = requests.post(
-                f'https://api.telegram.org/bot{bot_token}/sendDocument',
-                data=data,
-                files=files,
-                timeout=300  # 5 minutes timeout
-            )
+        # Upload file to Telegram (runs in background thread)
+        response = _post_multipart_sync(
+            f'https://api.telegram.org/bot{bot_token}/sendDocument',
+            {'chat_id': channel_id},
+            file_path,
+            'document',
+            file_name,
+            'application/octet-stream',
+            300,
+        )
         
         result = response.json()
         
@@ -1356,12 +1400,13 @@ async def download_file(request: Request, messageId: str, token: str, fileName: 
         if not messageId or not token:
             raise HTTPException(status_code=400, detail='Missing messageId or token')
         
-        # Verify token with backend
+        # Verify token with backend (non-blocking)
         try:
-            verify_response = requests.post(
+            verify_response = await asyncio.to_thread(
+                requests.post,
                 f"{CONFIG['BACKEND_URL']}/api/worker/verify-download-token",
                 data={'token': token},
-                timeout=10
+                timeout=10,
             )
             
             if verify_response.status_code != 200:
@@ -2030,13 +2075,16 @@ async def process_import_job(req: ImportRequest):
                 print(f"Uploading {fname} ({fsize} bytes) via Bot API")
                 
                 try:
-                    with open(file_path, 'rb') as f:
-                        bot_res = requests.post(
-                            f"https://api.telegram.org/bot{bot_token}/sendDocument",
-                            data={"chat_id": channel_id, "caption": fname},
-                            files={"document": (fname, f)},
-                            timeout=300 # 5 min timeout for 50MB
-                        )
+                    bot_res = await asyncio.to_thread(
+                        _post_multipart_sync,
+                        f"https://api.telegram.org/bot{bot_token}/sendDocument",
+                        {"chat_id": channel_id, "caption": fname},
+                        file_path,
+                        "document",
+                        fname,
+                        'application/octet-stream',
+                        300,
+                    )
                     
                     if bot_res.status_code == 200:
                         res_json = bot_res.json()
@@ -2134,10 +2182,11 @@ async def process_import_job(req: ImportRequest):
             }
             
             try:
-                web_res = requests.post(
+                web_res = await asyncio.to_thread(
+                    requests.post,
                     f"{CONFIG['BACKEND_URL']}/api/webhook/upload",
                     json=file_meta,
-                    timeout=10
+                    timeout=10,
                 )
                 if web_res.status_code != 200:
                     print(f"Webhook Failed: {web_res.status_code} - {web_res.text}")
@@ -2279,11 +2328,13 @@ async def share_upload(
     """
     Stream anonymous shared-folder uploads directly through the worker to Telegram
     (up to the owner's configured limit, max 2 GB) without touching Render RAM/disk.
+    Fully non-blocking with pooled TelegramClient, parallel fast_upload, & bounded semaphore.
     """
     import tempfile
     tmp_path = None
     try:
-        verify_res = requests.post(
+        verify_res = await asyncio.to_thread(
+            requests.post,
             f"{CONFIG['BACKEND_URL']}/api/worker/verify-share-upload-token",
             data={'token': token},
             timeout=15,
@@ -2299,7 +2350,7 @@ async def share_upload(
         safe_filename = (file.filename or 'upload.bin').replace('/', '_').replace('\\', '_')[:180]
         mime_type = file.content_type or 'application/octet-stream'
 
-        # Stream to temp file in 1 MB chunks, enforcing max_bytes strictly
+        # Stream to temp file in 1 MB chunks off the event loop, enforcing max_bytes strictly
         total_size = 0
         with tempfile.NamedTemporaryFile(delete=False) as tmp:
             tmp_path = tmp.name
@@ -2313,7 +2364,7 @@ async def share_upload(
                         status_code=413,
                         detail=f"File exceeds the {max_bytes // (1024 * 1024)} MB limit.",
                     )
-                tmp.write(chunk)
+                await asyncio.to_thread(tmp.write, chunk)
 
         if total_size == 0:
             raise HTTPException(status_code=400, detail='Uploaded file is empty.')
@@ -2323,49 +2374,60 @@ async def share_upload(
         tg_file_id = None
         upload_method = 'telethon'
 
-        # Fast path: Bot API for files <= 50 MB
-        if bot_token and total_size <= CONFIG.get('BOT_API_SIZE_LIMIT', 50 * 1024 * 1024):
-            with open(tmp_path, 'rb') as f_stream:
-                tg_res = requests.post(
+        # Bound heavy concurrent uploads so 20+ simultaneous uploads queue cleanly without OOM
+        async with _UPLOAD_SEMAPHORE:
+            # Fast path: non-blocking Bot API for files <= 50 MB
+            if bot_token and total_size <= CONFIG.get('BOT_API_SIZE_LIMIT', 50 * 1024 * 1024):
+                tg_res = await asyncio.to_thread(
+                    _post_multipart_sync,
                     f"https://api.telegram.org/bot{bot_token}/sendDocument",
-                    data={'chat_id': str(channel_id)},
-                    files={'document': (safe_filename, f_stream, mime_type)},
-                    timeout=300,
-                )
-            tg_data = tg_res.json()
-            if tg_data.get('ok'):
-                msg = tg_data['result']
-                tg_msg_id = msg.get('message_id')
-                tg_file_id = (msg.get('document') or {}).get('file_id')
-                upload_method = 'bot_api'
-
-        # Telethon path: handles files up to 2 GB (or Bot API fallback)
-        if tg_msg_id is None:
-            session_str = creds.get('telegram_session')
-            api_id = creds.get('telegram_api_id')
-            api_hash = creds.get('telegram_api_hash')
-            if not session_str or not api_id or not api_hash:
-                raise HTTPException(status_code=400, detail='Owner Telegram session not configured for large uploads.')
-            client = TelegramClient(StringSession(session_str), int(api_id), api_hash)
-            await client.connect()
-            try:
-                if not await client.is_user_authorized():
-                    raise HTTPException(status_code=401, detail='Owner Telegram session expired.')
-                sent = await client.send_file(
-                    channel_id,
+                    {'chat_id': str(channel_id)},
                     tmp_path,
-                    force_document=True,
-                    caption='',
-                    file_name=safe_filename,
+                    'document',
+                    safe_filename,
+                    mime_type,
+                    300,
                 )
+                tg_data = tg_res.json()
+                if tg_data.get('ok'):
+                    msg = tg_data['result']
+                    tg_msg_id = msg.get('message_id')
+                    tg_file_id = (msg.get('document') or {}).get('file_id')
+                    upload_method = 'bot_api'
+
+            # Telethon path: warm pooled client + parallel fast_upload for large files (> 5 MB)
+            if tg_msg_id is None:
+                session_str = creds.get('telegram_session')
+                api_id = creds.get('telegram_api_id')
+                api_hash = creds.get('telegram_api_hash')
+                if not session_str or not api_id or not api_hash:
+                    raise HTTPException(status_code=400, detail='Owner Telegram session not configured for large uploads.')
+                client = await _get_pooled_client(session_str, int(api_id), api_hash)
+                if total_size > 5 * 1024 * 1024:
+                    input_file = await fast_upload(client, tmp_path, total_size)
+                    sent = await client.send_file(
+                        channel_id,
+                        input_file,
+                        force_document=True,
+                        caption='',
+                        attributes=[],
+                        file_name=safe_filename,
+                    )
+                else:
+                    sent = await client.send_file(
+                        channel_id,
+                        tmp_path,
+                        force_document=True,
+                        caption='',
+                        file_name=safe_filename,
+                    )
                 tg_msg_id = sent.id
                 tg_file_id = get_file_id_fast(sent)
                 upload_method = 'telethon'
-            finally:
-                await client.disconnect()
 
-        # Register uploaded file metadata with backend
-        complete_res = requests.post(
+        # Register uploaded file metadata with backend (non-blocking)
+        complete_res = await asyncio.to_thread(
+            requests.post,
             f"{CONFIG['BACKEND_URL']}/api/worker/complete-share-upload",
             json={
                 'token': token,
@@ -2388,7 +2450,7 @@ async def share_upload(
     finally:
         if tmp_path and os.path.exists(tmp_path):
             try:
-                os.remove(tmp_path)
+                await asyncio.to_thread(os.remove, tmp_path)
             except Exception:
                 pass
 
